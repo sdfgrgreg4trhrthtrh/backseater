@@ -99,16 +99,17 @@ jobs:
           }
           #[cfg(test)]
           mod live_page_tests {
-              use super::*;
+              use super::{parse_live_page, TikTokLiveError};
               fn page(status: i64, owner: &str, room_id: &str) -> String {
                   let state = serde_json::json!({"LiveRoom":{"liveRoomUserInfo":{"user":{"uniqueId":owner,"roomId":room_id,"id":"456"},"liveRoom":{"status":status}}}});
                   format!("<script type='application/json' id='SIGI_STATE'>{state}</script>")
               }
               #[test]
-              fn resolves_public_live_metadata() {
-                  let room = parse_live_page(&page(2, "Creator", "123"), "creator").unwrap();
+              fn resolves_public_live_metadata() -> Result<(), TikTokLiveError> {
+                  let room = parse_live_page(&page(2, "Creator", "123"), "creator")?;
                   assert_eq!(room.room_id, "123");
                   assert_eq!(room.anchor_id, "456");
+                  Ok(())
               }
               #[test]
               fn recognizes_ended_streams() {
