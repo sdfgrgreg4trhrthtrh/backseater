@@ -1,0 +1,152 @@
+name: Experimental TikTok Windows build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: source
+    env:
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Lonanche/backseater
+          ref: v0.9.9
+          path: source
+          persist-credentials: false
+      - name: Apply TikTok room lookup fallback
+        run: |
+          @'
+          from pathlib import Path
+          p = Path('vendor/piratetok-live-rs/src/http/api.rs')
+          src = p.read_text(encoding='utf-8')
+          old = '''    let resp = client
+                  .get(&url)
+                  .send()
+                  .await?
+                  .error_for_status()?
+                  .text()
+                  .await?;
+              let json: Value = serde_json::from_str(&resp)?;'''
+          new = '''    let response = client.get(&url).send().await?;
+              if response.status() == reqwest::StatusCode::FORBIDDEN {
+                  return match fetch_room_id_from_live_page(&client, clean, params.timeout).await {
+                      Ok(room) => Ok(room),
+                      Err(err @ TikTokLiveError::HostNotOnline(_)) => Err(err),
+                      Err(err) => Err(TikTokLiveError::invalid(format!(
+                          "room API HTTP 403; public LIVE page lookup failed: {err}"
+                      ))),
+                  };
+              }
+              let resp = response.error_for_status()?.text().await?;
+              let json: Value = serde_json::from_str(&resp)?;'''
+          assert src.count(old) == 1, 'Upstream room lookup changed'
+          extra = '''
+          async fn fetch_room_id_from_live_page(
+              client: &reqwest::Client,
+              username: &str,
+              timeout: Duration,
+          ) -> Result<RoomIdResponse, TikTokLiveError> {
+              let url = format!("{}@{}/live", TIKTOK_URL_WEB, urlencoding::encode(username));
+              let html = client
+                  .get(url)
+                  .timeout(timeout.min(Duration::from_secs(6)))
+                  .send().await?.error_for_status()?.text().await?;
+              parse_live_page(&html, username)
+          }
+          fn parse_live_page(html: &str, username: &str) -> Result<RoomIdResponse, TikTokLiveError> {
+              for script in html.split("<script").skip(1) {
+                  let Some((attrs, body)) = script.split_once('>') else { continue; };
+                  if !attrs.split_ascii_whitespace().any(|attr| {
+                      attr == r#"id="SIGI_STATE""# || attr == "id='SIGI_STATE'"
+                  }) { continue; }
+                  let Some((json, _)) = body.split_once("</script>") else { continue; };
+                  let state: Value = serde_json::from_str(json.trim())?;
+                  let info = state.pointer("/LiveRoom/liveRoomUserInfo")
+                      .ok_or_else(|| TikTokLiveError::invalid("LIVE page has no room metadata"))?;
+                  if let Some(owner) = info.pointer("/user/uniqueId").and_then(Value::as_str) {
+                      if !owner.eq_ignore_ascii_case(username) {
+                          return Err(TikTokLiveError::invalid("LIVE page owner did not match username"));
+                      }
+                  }
+                  match info.pointer("/liveRoom/status").and_then(Value::as_i64) {
+                      Some(2) => {},
+                      Some(4) => return Err(TikTokLiveError::HostNotOnline("LIVE page reports ended stream".into())),
+                      _ => return Err(TikTokLiveError::invalid("LIVE page did not confirm an active room")),
+                  }
+                  let room_id = json_id(info.pointer("/user/roomId")).ok_or(TikTokLiveError::RoomIdMissing)?;
+                  let anchor_id = json_id(info.pointer("/user/id")).unwrap_or_default();
+                  return Ok(RoomIdResponse { room_id, anchor_id });
+              }
+              Err(TikTokLiveError::invalid("public LIVE page has no SIGI_STATE metadata"))
+          }
+          fn json_id(value: Option<&Value>) -> Option<String> {
+              let id = match value? {
+                  Value::String(s) => s.clone(),
+                  Value::Number(n) => n.as_u64()?.to_string(),
+                  _ => return None,
+              };
+              if id.is_empty() || id.bytes().all(|b| b == b'0') || !id.bytes().all(|b| b.is_ascii_digit()) {
+                  return None;
+              }
+              Some(id)
+          }
+          #[cfg(test)]
+          mod live_page_tests {
+              use super::*;
+              fn page(status: i64, owner: &str, room_id: &str) -> String {
+                  let state = serde_json::json!({"LiveRoom":{"liveRoomUserInfo":{"user":{"uniqueId":owner,"roomId":room_id,"id":"456"},"liveRoom":{"status":status}}}});
+                  format!("<script type='application/json' id='SIGI_STATE'>{state}</script>")
+              }
+              #[test]
+              fn resolves_public_live_metadata() {
+                  let room = parse_live_page(&page(2, "Creator", "123"), "creator").unwrap();
+                  assert_eq!(room.room_id, "123");
+                  assert_eq!(room.anchor_id, "456");
+              }
+              #[test]
+              fn recognizes_ended_streams() {
+                  assert!(matches!(parse_live_page(&page(4, "creator", "123"), "creator"), Err(TikTokLiveError::HostNotOnline(_))));
+              }
+              #[test]
+              fn rejects_invalid_metadata() {
+                  assert!(parse_live_page("<html>Unavailable</html>", "creator").is_err());
+                  assert!(parse_live_page(&page(2, "other", "123"), "creator").is_err());
+                  assert!(parse_live_page(&page(2, "creator", "0"), "creator").is_err());
+                  assert!(parse_live_page(&page(2, "creator", "abc"), "creator").is_err());
+              }
+          }
+          '''
+          marker = '/// Fetch detailed room info: title, viewer counts, stream URLs.'
+          assert src.count(marker) == 1
+          src = src.replace(old, new).replace(marker, extra + '\n' + marker)
+          p.write_bytes(src.encode('utf-8'))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: ilammy/setup-nasm@v1
+      - name: Test TikTok room metadata parsing
+        run: |
+          cargo test --manifest-path vendor/piratetok-live-rs/Cargo.toml --lib live_page_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows executable
+        run: ./scripts/check.ps1 -Check release
+      - name: Stage portable executable
+        run: |
+          New-Item -ItemType Directory -Force deliverable | Out-Null
+          Copy-Item target/release/backseater.exe deliverable/Backseater-0.9.9-TikTok-test.exe
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Backseater-0.9.9-TikTok-test-Windows
+          path: source/deliverable/Backseater-0.9.9-TikTok-test.exe
+          if-no-files-found: error
+          retention-days: 7
